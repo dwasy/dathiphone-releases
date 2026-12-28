@@ -1,0 +1,108 @@
+name: Publish signed firmware
+
+on:
+  push:
+    branches: [main]
+    paths: ['*.dathi']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-dathiphone
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'dwasy/dathiphone-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch the public commit
+        run: |
+          git init -q
+          git fetch -q --no-tags --depth=1 https://github.com/dwasy/dathiphone-releases.git "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+
+      - name: Validate the package and publish a new release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: dwasy/dathiphone-releases
+        shell: python3 {0}
+        run: |
+          import hashlib, json, os, re, struct, subprocess, tempfile
+          from pathlib import Path
+
+          def require(condition, reason):
+              if not condition:
+                  raise SystemExit(reason)
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+
+          def api(path, *args):
+              return json.loads(gh('api', 'repos/' + os.environ['GH_REPO'] + '/' + path, *args))
+
+          files = list(Path('.').glob('*.dathi'))
+          require(len(files) == 1, 'Expected one firmware package')
+          file = files[0]
+          require(file.is_file() and not file.is_symlink() and 1120 <= file.stat().st_size <= 0x640000 + 160,
+                  'Invalid firmware file or size')
+          data = file.read_bytes()
+          target, version, size, notes = struct.unpack_from('<16sII64s', data)
+          release = f'{version // 10000}.{version // 100 % 100}.{version % 100}'
+          tag = 'v' + release
+          require(target == b'DATHI.ES3C28P.v1' and 40003 <= version <= 999999, 'Unsupported target or version')
+          require(file.name == f'Dathiphone-{release}.dathi', 'Filename disagrees with signed version')
+          require(re.fullmatch(rb'[ -~]*\x00*', notes), 'Invalid release note')
+          image = data[88:88 + size]
+          signature = data[88 + size:]
+          require(1024 <= size <= 0x640000 and 8 <= len(signature) <= 72, 'Invalid payload size')
+          require(image[0] == 0xe9 and image[12:14] == b'\x09\x00' and image[23] == 1 and
+                  image[32:36] == b'2T\xcd\xab' and hashlib.sha256(image[:-32]).digest() == image[-32:],
+                  'Invalid ESP32-S3 image')
+          key = 'update-public.pem'
+          der = subprocess.check_output(['openssl', 'pkey', '-pubin', '-in', key, '-outform', 'DER'])
+          require(hashlib.sha256(der).hexdigest() == 'c7aff70b4068073e696a1051635b418947510011488c3878387124f95fbab479'
+                  and image.count(data[:20] + der) == 1, 'Wrong verification key or embedded identity')
+          with tempfile.NamedTemporaryFile() as sig:
+              sig.write(signature)
+              sig.flush()
+              subprocess.run(['openssl', 'dgst', '-sha256', '-verify', key, '-signature', sig.name],
+                             input=data[:88 + size], check=True)
+
+          sha = os.environ['GITHUB_SHA']
+          digest = hashlib.sha256(data).hexdigest()
+          def verify_published(entry):
+              assets = entry['assets']
+              require(not entry['draft'] and not entry['prerelease'] and len(assets) == 1 and
+                      assets[0]['name'] == file.name and assets[0]['state'] == 'uploaded' and
+                      assets[0]['size'] == len(data), 'Unexpected release state or assets')
+              require(api('git/ref/tags/' + tag)['object']['sha'] == sha, 'Tag points to another commit')
+              with tempfile.TemporaryDirectory() as temp:
+                  gh('release', 'download', tag, '--pattern', file.name, '--dir', temp)
+                  require((Path(temp) / file.name).read_bytes() == data, 'Release download differs from signed file')
+              print(f'Verified {tag}  SHA-256 {digest}')
+
+          # Serialize publishers and reject replacements, out-of-order builds and stale reruns.
+          existing = None
+          for page in api('releases?per_page=100', '--paginate', '--slurp'):
+              for item in page:
+                  name = item['tag_name']
+                  if name == tag:
+                      existing = item
+                  elif not item['draft'] and not item['prerelease']:
+                      require(re.fullmatch(r'v\d{1,2}\.\d{1,2}\.\d{1,2}', name) and
+                              tuple(map(int, name[1:].split('.'))) < tuple(map(int, release.split('.'))),
+                              'Refusing a downgrade or unrecognized prior version')
+          if existing:
+              verify_published(existing)
+          else:
+              require(api('commits/main')['sha'] == sha, 'A newer commit is on main')
+              require(not any(ref['ref'] == 'refs/tags/' + tag for ref in api('git/matching-refs/tags/' + tag)),
+                      'A tag already exists without a corresponding release')
+              print(gh('release', 'create', tag, str(file), '--target', sha, '--latest',
+                       '--title', 'Dathiphone ' + release, '--notes', 'Signed ESP32-S3 firmware. SHA-256: ' + digest))
+              verify_published(api('releases/tags/' + tag))
